@@ -1,0 +1,58 @@
+name: Manual Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: 'Target stage (dev, staging, prod)'
+        required: true
+        default: 'dev'
+      lambda_timestamp:
+        description: 'Optional Serverless deployment timestamp to roll back to (leave blank for previous)'
+        required: false
+        default: ''
+      ecs_task_revision:
+        description: 'Optional ECS task definition family:revision (e.g. devops-graphql-prod-graphql-server:4)'
+        required: false
+        default: ''
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-southeast-2
+
+      - name: Rollback Serverless Framework Lambda Stack
+        working-directory: backend-lambda
+        run: |
+          npm ci
+          if [ -n "${{ inputs.lambda_timestamp }}" ]; then
+            npx serverless@3 rollback --timestamp "${{ inputs.lambda_timestamp }}" --stage "${{ inputs.stage }}"
+          else
+            npx serverless@3 rollback --stage "${{ inputs.stage }}"
+          fi
+
+      - name: Rollback ECS Fargate Service (if task revision provided)
+        if: inputs.ecs_task_revision != ''
+        run: |
+          aws ecs update-service \
+            --cluster "devops-graphql-${{ inputs.stage }}-cluster" \
+            --service "devops-graphql-${{ inputs.stage }}-graphql-service" \
+            --task-definition "${{ inputs.ecs_task_revision }}" \
+            --force-new-deployment
+          aws ecs wait services-stable \
+            --cluster "devops-graphql-${{ inputs.stage }}-cluster" \
+            --services "devops-graphql-${{ inputs.stage }}-graphql-service"

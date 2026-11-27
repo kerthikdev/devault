@@ -1,0 +1,168 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  STAGE: dev
+
+jobs:
+  test-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+        env:
+          VITE_GRAPHQL_HTTP_URL: ${{ vars.GRAPHQL_HTTP_URL }}
+          VITE_GRAPHQL_WS_URL: ${{ vars.GRAPHQL_WS_URL }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+  test-backend-lambda:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend-lambda
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: backend-lambda/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  test-graphql-server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: graphql-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: graphql-server/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  validate-terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infrastructure
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.9.8'
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+  deploy-backend:
+    needs: [test-backend-lambda, test-graphql-server, validate-terraform]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push GraphQL Server image to ECR
+        working-directory: graphql-server
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPO: devops-graphql-${{ env.STAGE }}-graphql-server
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t "$ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG" -t "$ECR_REGISTRY/$ECR_REPO:latest" .
+          docker push "$ECR_REGISTRY/$ECR_REPO:$IMAGE_TAG"
+          docker push "$ECR_REGISTRY/$ECR_REPO:latest"
+
+      - name: Deploy ECS Fargate Service (circuit breaker enabled)
+        run: |
+          aws ecs update-service \
+            --cluster "devops-graphql-${{ env.STAGE }}-cluster" \
+            --service "devops-graphql-${{ env.STAGE }}-graphql-service" \
+            --force-new-deployment
+          aws ecs wait services-stable \
+            --cluster "devops-graphql-${{ env.STAGE }}-cluster" \
+            --services "devops-graphql-${{ env.STAGE }}-graphql-service"
+
+      - name: Deploy Lambda functions via Serverless Framework
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - working-directory: backend-lambda
+        run: |
+          npm ci
+          npm run build
+          npx serverless@3 deploy --stage "${{ env.STAGE }}" --region "${{ env.AWS_REGION }}"
+
+      - name: Smoke test GraphQL Lambda endpoint
+        id: smoke
+        run: |
+          curl -fsSL "${{ vars.GRAPHQL_HEALTH_URL }}" | grep -q '"status":"ok"'
+
+      - name: Automatic Rollback on Deployment Failure
+        if: failure()
+        working-directory: backend-lambda
+        run: |
+          echo "Deployment or smoke test failed; rolling back Serverless stack..."
+          npx serverless@3 rollback --stage "${{ env.STAGE }}" --region "${{ env.AWS_REGION }}" || true
+
+  deploy-frontend:
+    needs: [test-frontend, deploy-backend]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Configure AWS Credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Sync React build to S3 and invalidate CloudFront
+        run: |
+          aws s3 sync frontend/dist "s3://${{ vars.FRONTEND_S3_BUCKET }}" --delete
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --paths "/*"
