@@ -130,7 +130,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          npx serverless@3 deploy --stage "${{ env.STAGE }}" --region "${{ env.AWS_REGION }}"
+          npx --yes serverless@3 deploy --stage "${{ env.STAGE }}" --region "${{ env.AWS_REGION }}"
 
       - name: Smoke test GraphQL Lambda endpoint
         id: smoke
@@ -142,7 +142,7 @@ jobs:
         working-directory: backend-lambda
         run: |
           echo "Deployment or smoke test failed; rolling back Serverless stack..."
-          npx serverless@3 rollback --stage "${{ env.STAGE }}" --region "${{ env.AWS_REGION }}" || true
+          npx --yes serverless@3 rollback --stage "${{ env.STAGE }}" --region "${{ env.AWS_REGION }}" || true
 
   deploy-frontend:
     needs: [test-frontend, deploy-backend]

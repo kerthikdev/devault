@@ -181,9 +181,7 @@ resource "aws_iam_role_policy" "github_actions_policy" {
       {
         Effect = "Allow"
         Action = [
-          "s3:PutObject",
-          "s3:DeleteObject",
-          "s3:ListBucket",
+          "s3:*",
           "cloudfront:CreateInvalidation",
           "ecr:GetAuthorizationToken",
           "ecr:BatchCheckLayerAvailability",
@@ -198,7 +196,16 @@ resource "aws_iam_role_policy" "github_actions_policy" {
           "cloudformation:*",
           "lambda:*",
           "apigateway:*",
+          "logs:*",
+          "xray:*",
           "iam:PassRole",
+          "iam:GetRole",
+          "iam:CreateRole",
+          "iam:DeleteRole",
+          "iam:PutRolePolicy",
+          "iam:DeleteRolePolicy",
+          "iam:AttachRolePolicy",
+          "iam:DetachRolePolicy",
           "ssm:GetParameter"
         ]
         Resource = "*"
